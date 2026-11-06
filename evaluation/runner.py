@@ -14,6 +14,20 @@ Modes
   The *predicted* state warm-starts the estimator; its output is fused with a
   fixed measurement noise R, gated by NIS (χ²₂ 99.9 %), and after
   ``reacq_after`` consecutive rejections the filter is re-initialised cold.
+- ``kf_crab=True`` (default): adds the crab angle (nose minus ground track) as a
+  fourth state, ``s = [yaw, yaw_rate, lat, crab]``, and moves the aircraft
+  along its ground track instead of its nose:
+
+      lat'  = lat + Δalong · tan(yaw_mid − crab)
+      crab' = crab                              (random walk, kf_Q_crab)
+
+  In a crosswind the aircraft flies crabbed (nose into the wind, track along
+  the approach); the 3-state model then drifts sideways by Δalong·tan(crab)
+  every frame, and on the xp12 test flights with ~7 m/s crosswind (~10° crab)
+  that showed as a 3–5 m cross-track bias and a reject/re-acquire sawtooth.
+  The crab is observable through the lateral measurements; it starts at the
+  first measured yaw (ground track along the runway). ``kf_crab=False`` is the
+  original 3-state filter.
 
 Perturbations (robustness ablations)
 - ``dof_noise``: per-frame Gaussian noise on the 4 "known" DOF fed to the
@@ -47,6 +61,9 @@ class RunConfig:
     kf_R_diag: tuple[float, float] = (0.15**2, 2.0**2)  # measurement noise (deg², m²)
     # process noise per source frame on (yaw, yaw_rate, lat)
     kf_Q_diag: tuple[float, float, float] = (0.02**2, 0.01**2, 0.1**2)
+    kf_crab: bool = True  # crab-angle state; False = original [yaw, yaw_rate, lat] model
+    kf_Q_crab: float = 0.01**2  # crab random walk per source frame (deg²)
+    kf_P0_crab: float = 5.0**2  # initial crab variance (deg²)
     nis_gate: float = CHI2_2DOF_999
     reacq_after: int = 3
     init_P_diag: tuple[float, float] = (2.0**2, 10.0**2)
@@ -71,31 +88,43 @@ def _noisy_params(pose, scene, noise: dict, rng: np.random.Generator) -> GDofPar
 
 
 class KinematicEKF:
-    """EKF on s = [yaw (deg), yaw_rate (deg/frame), lat (m)] with z = [yaw, lat]."""
-
-    H = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    """EKF on s = [yaw (deg), yaw_rate (deg/frame), lat (m)] (+ crab (deg) if ``cfg.kf_crab``),
+    with z = [yaw, lat]."""
 
     def __init__(self, cfg: RunConfig):
         self.cfg = cfg
+        self.n = 4 if cfg.kf_crab else 3
+        self.H = np.zeros((2, self.n))
+        self.H[0, 0] = self.H[1, 2] = 1.0
         self.s: np.ndarray | None = None
-        self.P = np.zeros((3, 3))
+        self.P = np.zeros((self.n, self.n))
         self.R = np.diag(cfg.kf_R_diag)
+        self.Q = np.diag(list(cfg.kf_Q_diag) + ([cfg.kf_Q_crab] if cfg.kf_crab else []))
         self.n_reject = 0
 
     def init(self, z: np.ndarray) -> None:
-        self.s = np.array([z[0], 0.0, z[1]])
-        self.P = np.diag([self.R[0, 0], 0.1**2, self.R[1, 1]])
+        s = [z[0], 0.0, z[1]]
+        P = [self.R[0, 0], 0.1**2, self.R[1, 1]]
+        if self.cfg.kf_crab:  # assume the ground track starts along the runway
+            s.append(z[0])
+            P.append(self.cfg.kf_P0_crab)
+        self.s = np.array(s)
+        self.P = np.diag(P)
         self.n_reject = 0
 
     def predict(self, dk: float, d_along: float) -> None:
-        yaw, rate, lat = self.s
-        yaw_mid = (yaw + 0.5 * rate * dk) * _D2R
-        sec2 = 1.0 / math.cos(yaw_mid) ** 2
-        self.s = np.array([yaw + rate * dk, rate, lat + d_along * math.tan(yaw_mid)])
-        F = np.array(
-            [[1.0, dk, 0.0], [0.0, 1.0, 0.0], [d_along * sec2 * _D2R, d_along * sec2 * _D2R * 0.5 * dk, 1.0]]
-        )
-        self.P = F @ self.P @ F.T + np.diag(self.cfg.kf_Q_diag) * dk
+        yaw, rate, lat = self.s[:3]
+        crab = self.s[3] if self.cfg.kf_crab else 0.0
+        track_mid = (yaw + 0.5 * rate * dk - crab) * _D2R  # = yaw_mid without a crab state
+        g = d_along / math.cos(track_mid) ** 2 * _D2R       # d lat' / d track (per deg)
+        self.s = self.s.copy()
+        self.s[:3] = [yaw + rate * dk, rate, lat + d_along * math.tan(track_mid)]
+        F = np.eye(self.n)
+        F[0, 1] = dk
+        F[2, 0], F[2, 1] = g, g * 0.5 * dk
+        if self.cfg.kf_crab:
+            F[2, 3] = -g
+        self.P = F @ self.P @ F.T + self.Q * dk
 
     @property
     def z_pred(self) -> np.ndarray:
@@ -115,7 +144,7 @@ class KinematicEKF:
         self.n_reject = 0
         K = self.P @ self.H.T @ np.linalg.inv(S)
         self.s = self.s + K @ innov
-        self.P = (np.eye(3) - K @ self.H) @ self.P
+        self.P = (np.eye(self.n) - K @ self.H) @ self.P
         return nis, True
 
 

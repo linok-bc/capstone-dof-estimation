@@ -70,7 +70,7 @@ mask source ──► estimator(prior) ──► tracker (cold | t−1 | EKF + N
   prediction `Δlat = Δalong·tan(yaw)` (known along-track). On GT this model
   predicts lateral to 0.02–0.05 m/frame vs 0.16–0.63 m for a constant model.
   NIS gate χ²₂(99.9 %), cold re-acquisition after 3 rejections.
-- `kf_crab=True` (default on the `crab-ekf` branch): adds the crab angle (nose
+- `kf_crab=True` (default): adds the crab angle (nose
   minus ground track) as a fourth state and predicts `Δlat = Δalong·tan(yaw − crab)`.
   In a crosswind the 3-state model drifts sideways; on the 88-flight XP12 test
   split cross-track MAE goes 2.17 m → 0.52 m. `kf_crab=False` is the 3-state filter.

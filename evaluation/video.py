@@ -33,7 +33,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from pose_estimation.g_dof import GDofParams, GDofState, corners_dict_to_polygon, g_dof_corners
+from pose_estimation.g_dof import GDofParams, GDofState, g_dof_polygon
 from runway_detection.xp12.calibration import XP12Calibration, pose_from_frame, scene_from_calibration
 from runway_detection.xp12.loader import XP12Sequence
 
@@ -137,7 +137,7 @@ def _top_view(df: pd.DataFrame, calib: XP12Calibration, width: int, height: int)
 
 def _quad(scene, params, yaw, lat) -> np.ndarray | None:
     try:
-        return corners_dict_to_polygon(g_dof_corners(scene, params, GDofState(float(yaw), float(lat))))
+        return g_dof_polygon(scene, params, GDofState(float(yaw), float(lat)))
     except ValueError:
         return None
 

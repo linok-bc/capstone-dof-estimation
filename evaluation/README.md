@@ -54,13 +54,46 @@ mask source ──► estimator(prior) ──► tracker (cold | t−1 | EKF + N
 | `maskfit_orig` | repo default `estimate_pose_mask_space` (raster render, L2, LM w/ early stop) |
 | `maskfit_orig_defaultgrid` | same, repo default cold grid (±8°, ±80 m) |
 | `maskfit_analytic` | + analytic anti-aliased renderer (`OptimizerConfig.renderer="analytic"`) |
-| `maskfit_analytic_lm` | + LM without the absolute early stop (`lm_min_cost_drop=0`), refine-only when tracking |
+| `maskfit_analytic_lm` | + LM without the absolute early stop (`lm_min_cost_drop=0`), refine-only when tracking; past the threshold also fits a height correction (below) |
+| `maskfit_analytic_lm_fixed_height` | same, but the known height is used as is past the threshold (no height search) |
 | `maskfit_analytic_lm_grid` | + warm hierarchical grid before LM when tracking |
 | `maskfit_dice` / `_gd` / `_ds32` / `_ds96` / `_noblur` | metric, optimizer, resolution, blur ablations |
 | `edgefit` / `edgefit_priorassign` | spec_edges Huber LM; contour split by observed axis / by prior edges (spec §4) |
 | `cornerfit` | 2-DOF LM on the 4 extracted corners, known DOF fixed |
 | `homography` / `homography_it5` | warm-started plane readout, 1 / 5 re-linearisations |
 | `pnp` | OpenCV IPPE 6-DOF PnP on the corners (ignores known DOF) |
+
+### Past the threshold
+
+Once the aircraft passes the threshold the runway's near corners are behind the camera
+and cannot be projected. `g_dof.project_runway_polygon_local` clips the runway rectangle
+against a plane 1 m in front of the camera first, so the rendered polygon is the part of
+the runway still ahead (the analytic renderer takes any convex polygon). Before the
+threshold the clip is a no-op and results are unchanged.
+
+The known height is referenced to the threshold elevation; a few metres up, a sub-metre
+difference from the runway surface underneath skews the fit, and on the ground the difference
+can reach several metres. Past the threshold `MaskFit(height_search=...)` therefore also
+searches a height correction (−3…+3 m, then ±0.25/±0.125 m) and keeps the lowest-cost
+(yaw, lateral) fit; the known runway width ties the edges' slopes to height. With
+`height_track` the grid is centred on the previous frame's correction (and a cold fit uses that
+correction), so it follows offsets beyond ±3 m. With `crop_full_rows` the fit drops the rows
+below where the mask fills the image width: on the ground only a thin strip below the horizon
+shows the runway's edges. `RunConfig.kf_Q_past_diag` lets the EKF turn faster past the
+threshold (flare, de-crab at touchdown, rollout steering). `maskfit_analytic_lm` uses all of
+these.
+
+On the 88-flight XP12 test split (DeepLabV3+ masks, crab EKF; the recordings run through
+touchdown, typically ~340 m past the threshold, and ~190 m of rollout):
+
+| Past the threshold | clip + ±3 m height search | + tracked height, row crop, past-threshold Q |
+|---|---|---|
+| 0–200 m | 0.78 m / 0.18° | 0.51 m / 0.12° |
+| 200 m to touchdown | 2.38 m / 1.42° | 1.15 m / 0.50° |
+| touchdown to the end | 20.6 m / 12.9° | 3.25 m / 1.73° |
+
+Clipping alone gives 0.98 m / 0.35° in the first 200 m. Results before the threshold are
+unchanged.
 
 ### Tracking
 

@@ -71,6 +71,21 @@ def roi_from_mask(
     return ROIBox(y0, y1, x0, x1)
 
 
+def crop_full_width_rows(roi: ROIBox, mask: np.ndarray, *, frac: float = 0.98, keep_px: int = 24) -> ROIBox:
+    """Cut ``roi`` off ``keep_px`` below the first row the mask fills across ``frac`` of the image.
+
+    On the runway the mask fills the bottom of the image from side to side; those rows say
+    nothing about yaw or cross-track (any pose near the truth fills them too), and in a square
+    downsample of the whole box they crowd the edges near the horizon, where the information
+    is, into a pixel or two.
+    """
+    full = np.flatnonzero(mask[roi.y0 : roi.y1].mean(axis=1) >= frac)
+    if full.size == 0:
+        return roi
+    y1 = min(roi.y1, roi.y0 + int(full[0]) + keep_px)
+    return ROIBox(roi.y0, max(y1, roi.y0 + 16), roi.x0, roi.x1)
+
+
 def downsample_mask(mask: np.ndarray, size: int) -> np.ndarray:
     """Resize mask to (size, size) with area interpolation for soft/binary masks."""
     import cv2

@@ -138,16 +138,18 @@ class _EvalContext:
 
     def _render_analytic(self, state: GDofState) -> np.ndarray:
         """
-        Soft quad coverage on the (ds × ds) ROI grid.
+        Soft polygon coverage on the (ds × ds) ROI grid.
 
         Coverage = Π_edges Φ(d_k / σ) with d_k the signed distance (full-res px,
         + inside) from each downsampled pixel center to edge k, and
         σ² = blur² + (pixel footprint)²/12 (box-filter variance of the area
-        downsample). Exact away from corners; the quad must be convex.
+        downsample). Exact away from corners; the polygon must be convex. It is
+        the runway clipped to the part in front of the camera (g_dof_polygon):
+        the 4 corners before the threshold, the near-plane cut past it.
         """
-        from pose_estimation.g_dof import corners_dict_to_polygon, g_dof_corners
+        from pose_estimation.g_dof import g_dof_polygon
 
-        corners = corners_dict_to_polygon(g_dof_corners(self.scene, self.params, state))
+        corners = g_dof_polygon(self.scene, self.params, state)
         n = self.ds_size
         step_x = self.roi.width / n
         step_y = self.roi.height / n
@@ -161,9 +163,9 @@ class _EvalContext:
         )
         orient = 1.0 if area2 > 0 else -1.0
         cov = np.ones((n, n), dtype=np.float64)
-        for k in range(4):
+        for k in range(len(corners)):
             p = corners[k]
-            q = corners[(k + 1) % 4]
+            q = corners[(k + 1) % len(corners)]
             e = q - p
             length = math.hypot(float(e[0]), float(e[1]))
             if length < 1e-9:

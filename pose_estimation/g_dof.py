@@ -5,6 +5,13 @@ Given fixed along-track distance, height, pitch, and roll, renders the runway
 rectangle mask as a function of LARD yaw and cross-track offset in the local
 runway frame.
 
+Past the threshold the runway's near corners are behind the camera and cannot
+be projected. ``project_runway_polygon_local`` clips the rectangle against a
+plane ``NEAR_PLANE_M`` in front of the camera first, so the model is the part
+of the runway ahead of the aircraft (a convex polygon, usually still 4 vertices:
+the far corners and two points on the near plane). With every corner ahead of
+the plane the clip is a no-op and the polygon is the 4 projected corners.
+
 Reference: Restart/spec.md §4.1.
 """
 
@@ -100,6 +107,53 @@ def project_corners_local(
     return projected
 
 
+NEAR_PLANE_M = 1.0  # runway points closer than this to the camera plane are clipped away
+
+
+def _clip_near(points_cam: np.ndarray, near_m: float) -> np.ndarray:
+    """Sutherland–Hodgman: keep the part of a polygon (camera frame, x forward) with x >= near_m."""
+    out = []
+    n = len(points_cam)
+    for k in range(n):
+        a, b = points_cam[k], points_cam[(k + 1) % n]
+        da, db = a[0] - near_m, b[0] - near_m
+        if da >= 0:
+            out.append(a)
+        if (da >= 0) != (db >= 0):
+            out.append(a + (b - a) * (da / (da - db)))
+    return np.array(out, dtype=float).reshape(-1, 3)
+
+
+def project_runway_polygon_local(
+    scene: RunwayScene,
+    pose: CameraPoseLocal,
+    *,
+    near_m: float = NEAR_PLANE_M,
+) -> np.ndarray:
+    """
+    Pixel polygon (N, 2) of the part of the runway in front of the camera.
+
+    Vertex order follows TR → TL → BL → BR; when only the threshold corners (BL, BR)
+    are behind the camera they are replaced by their near-plane crossings, so the
+    polygon keeps 4 vertices in the same order. Raises ValueError if nothing is left.
+    """
+    cam_pos = pose.position_local
+    x_cam, y_cam, z_cam = apply_rotations_intrinsic(
+        *np.radians([scene.runway_azimuth_deg - pose.yaw_cam_deg, 90.0 - pose.pitch_cam_deg, pose.roll_cam_deg])
+    )
+    pts = np.array(
+        [point_in_camera_frame(np.asarray(p, dtype=float) - cam_pos, x_cam, y_cam, z_cam)
+         for p in scene.corner_points_local]
+    )
+    if np.all(pts[:, 0] >= near_m):
+        kept = pts
+    else:
+        kept = _clip_near(pts, near_m)
+        if len(kept) < 3:
+            raise ValueError("Runway is entirely behind the camera")
+    return np.array([scene.intrinsics.project_camera_point(p) for p in kept], dtype=float)
+
+
 def corners_dict_to_polygon(corners: dict[str, tuple[float, float]]) -> np.ndarray:
     """Return (4, 2) float array TR → TL → BL → BR."""
     return np.array([corners[name] for name in CORNER_NAMES], dtype=float)
@@ -134,16 +188,19 @@ def g_dof(
     Returns a binary mask of shape (H, W).
     """
     pose = camera_pose_from_g_dof(params, state)
-    corners = project_corners_local(scene, pose)
-    corners_px = corners_dict_to_polygon(corners)
     mask = render_runway_mask(
-        corners_px,
+        project_runway_polygon_local(scene, pose),
         params.intrinsics.width,
         params.intrinsics.height,
     )
     if return_corners:
-        return mask, corners
+        return mask, project_corners_local(scene, pose)
     return mask
+
+
+def g_dof_polygon(scene: RunwayScene, params: GDofParams, state: GDofState) -> np.ndarray:
+    """Pixel polygon of the runway in front of the camera (see project_runway_polygon_local)."""
+    return project_runway_polygon_local(scene, camera_pose_from_g_dof(params, state))
 
 
 def g_dof_corners(

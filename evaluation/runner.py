@@ -28,6 +28,9 @@ Modes
   The crab is observable through the lateral measurements; it starts at the
   first measured yaw (ground track along the runway). ``kf_crab=False`` is the
   original 3-state filter.
+- Past the threshold (``along_track_m < 0``) the process noise is ``kf_Q_past_diag``:
+  the flare, the de-crab at touchdown and the steering on the rollout turn the aircraft
+  far faster than on the approach.
 
 Perturbations (robustness ablations)
 - ``dof_noise``: per-frame Gaussian noise on the 4 "known" DOF fed to the
@@ -64,6 +67,10 @@ class RunConfig:
     kf_crab: bool = True  # crab-angle state; False = original [yaw, yaw_rate, lat] model
     kf_Q_crab: float = 0.01**2  # crab random walk per source frame (deg²)
     kf_P0_crab: float = 5.0**2  # initial crab variance (deg²)
+    # process noise per source frame on (yaw, yaw_rate, lat[, crab]) past the threshold, where
+    # the flare, the de-crab at touchdown and the rollout steering turn the aircraft faster;
+    # None = kf_Q_diag / kf_Q_crab throughout
+    kf_Q_past_diag: tuple[float, ...] | None = (0.1**2, 0.2**2, 0.3**2, 1.0**2)
     nis_gate: float = CHI2_2DOF_999
     reacq_after: int = 3
     init_P_diag: tuple[float, float] = (2.0**2, 10.0**2)
@@ -100,6 +107,7 @@ class KinematicEKF:
         self.P = np.zeros((self.n, self.n))
         self.R = np.diag(cfg.kf_R_diag)
         self.Q = np.diag(list(cfg.kf_Q_diag) + ([cfg.kf_Q_crab] if cfg.kf_crab else []))
+        self.Q_past = np.diag(cfg.kf_Q_past_diag[: self.n]) if cfg.kf_Q_past_diag else self.Q
         self.n_reject = 0
 
     def init(self, z: np.ndarray) -> None:
@@ -112,7 +120,7 @@ class KinematicEKF:
         self.P = np.diag(P)
         self.n_reject = 0
 
-    def predict(self, dk: float, d_along: float) -> None:
+    def predict(self, dk: float, d_along: float, past: bool = False) -> None:
         yaw, rate, lat = self.s[:3]
         crab = self.s[3] if self.cfg.kf_crab else 0.0
         track_mid = (yaw + 0.5 * rate * dk - crab) * _D2R  # = yaw_mid without a crab state
@@ -124,7 +132,7 @@ class KinematicEKF:
         F[2, 0], F[2, 1] = g, g * 0.5 * dk
         if self.cfg.kf_crab:
             F[2, 3] = -g
-        self.P = F @ self.P @ F.T + self.Q * dk
+        self.P = F @ self.P @ F.T + (self.Q_past if past else self.Q) * dk
 
     @property
     def z_pred(self) -> np.ndarray:
@@ -197,7 +205,7 @@ def run_sequence(
         prior, P_prior = None, np.diag(cfg.init_P_diag)
         if cfg.mode == "track":
             if ekf is not None and ekf.s is not None:
-                ekf.predict(dk, d_along)
+                ekf.predict(dk, d_along, past=params.along_track_m < 0)
                 prior, P_prior = GDofState(*map(float, ekf.z_pred)), ekf.P_z
             elif ekf is None and x is not None:
                 prior, P_prior = GDofState(float(x[0]), float(x[1])), P
@@ -275,6 +283,7 @@ def run_sequence(
             "n_evals": est.n_evals,
             "n_iters": est.n_iters,
             "fail": est.extra.get("fail", ""),
+            "height_corr_m": est.extra.get("height_corr_m", 0.0),
         }
         if log_seg_iou and cfg.source != "gt" and mask is not None:
             row["seg_iou"] = mask_iou(mask, gt_mask(f))

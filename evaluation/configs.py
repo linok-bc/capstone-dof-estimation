@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
-from evaluation.estimators import COLD_WIDE_LEVELS, CornerFit, EdgeFit, Estimator, Homography, MaskFit, PnP
+from evaluation.estimators import (
+    COLD_WIDE_LEVELS, HEIGHT_SEARCH_GRID, CornerFit, EdgeFit, Estimator, Homography, MaskFit, PnP,
+)
 from evaluation.runner import RunConfig
 from pose_estimation.metrics import MaskMetric
 from pose_estimation.optimize import DEFAULT_COARSE_LEVELS, WARM_START_COARSE_LEVELS, OptimizerConfig
@@ -25,7 +27,13 @@ def make_method(name: str) -> Estimator:
         "maskfit_orig": lambda: MaskFit(_ORIG, COLD_WIDE_LEVELS, WARM_START_COARSE_LEVELS, name="maskfit_orig"),
         "maskfit_orig_defaultgrid": lambda: MaskFit(_ORIG, DEFAULT_COARSE_LEVELS, WARM_START_COARSE_LEVELS, name="maskfit_orig_defaultgrid"),
         "maskfit_analytic": lambda: MaskFit(_AN, COLD_WIDE_LEVELS, WARM_START_COARSE_LEVELS, name="maskfit_analytic"),
-        "maskfit_analytic_lm": lambda: MaskFit(_AN_LM, COLD_WIDE_LEVELS, None, name="maskfit_analytic_lm"),
+        # past the threshold it also fits a height correction, tracked frame to frame, on the
+        # rows above where the mask fills the image width (see estimators.MaskFit)
+        "maskfit_analytic_lm": lambda: MaskFit(_AN_LM, COLD_WIDE_LEVELS, None, name="maskfit_analytic_lm",
+                                               height_search=HEIGHT_SEARCH_GRID, height_track=True,
+                                               crop_full_rows=True),
+        "maskfit_analytic_lm_fixed_height": lambda: MaskFit(_AN_LM, COLD_WIDE_LEVELS, None,
+                                                            name="maskfit_analytic_lm_fixed_height"),
         "maskfit_analytic_lm_grid": lambda: MaskFit(_AN_LM, COLD_WIDE_LEVELS, WARM_START_COARSE_LEVELS, name="maskfit_analytic_lm_grid"),
         "maskfit_dice": lambda: MaskFit(replace(_AN_LM, metric=MaskMetric.DICE), COLD_WIDE_LEVELS, None, name="maskfit_dice"),
         "maskfit_gd": lambda: MaskFit(replace(_AN_LM, refine_method="gd"), COLD_WIDE_LEVELS, None, name="maskfit_gd"),

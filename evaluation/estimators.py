@@ -37,6 +37,7 @@ from pose_estimation.g_dof import (
     g_dof_corners,
 )
 from pose_estimation.optimize import CoarseLevel, OptimizerConfig, estimate_pose_mask_space
+from pose_estimation.roi import ROIBox, crop_full_width_rows, roi_from_mask
 from pose_estimation.runway_model import RunwayScene
 from runway_detection.homography.measure import measure_from_image_corners
 from runway_detection.homography.plane_homography import homography_from_pose
@@ -180,14 +181,34 @@ class Estimator:
 # ------------------------------------------------------------------ maskfit
 
 
+# Past the threshold the INS height is still referenced to the threshold elevation, and a
+# few metres up a sub-metre difference from the runway surface underneath (slope, camera
+# mount) skews the fit. There the camera height is fitted too: the known runway width ties
+# the two edges' slopes to height. Height corrections (m) tried around the INS value:
+HEIGHT_SEARCH_GRID: tuple[float, ...] = tuple(np.arange(-3.0, 3.01, 0.5))
+HEIGHT_SEARCH_REFINE: tuple[float, ...] = (0.25, 0.125)  # then ± these steps around the best
+
+
 @dataclass
 class MaskFit(Estimator):
-    """``estimate_pose_mask_space`` with separate cold / warm search settings."""
+    """``estimate_pose_mask_space`` with separate cold / warm search settings.
+
+    With ``height_search`` set, frames past the threshold (``along_track_m < 0``) that have a
+    prior also search a correction to the known height (grid, then ± refine steps) and keep the
+    (yaw, lateral) fit with the lowest cost; ``extra["height_corr_m"]`` records it. With
+    ``height_track`` the grid is centred on the previous frame's correction, so it can follow
+    an offset beyond the grid, and a cold fit past the threshold uses that correction too. The
+    tracked correction resets to 0 on every frame before the threshold.
+    """
 
     config: OptimizerConfig = field(default_factory=OptimizerConfig)
     cold_levels: tuple[CoarseLevel, ...] = COLD_WIDE_LEVELS
     warm_levels: tuple[CoarseLevel, ...] | None = None  # None → refine only from prior
     name: str = "maskfit"
+    height_search: tuple[float, ...] | None = None
+    height_track: bool = False
+    crop_full_rows: bool = False  # past the threshold, fit only the rows above where the mask fills the width
+    _dh: float = field(default=0.0, init=False, repr=False)  # tracked height correction (m)
 
     def _estimate(self, inp, prior, P_prior) -> Estimate:
         if prior is None:
@@ -199,17 +220,35 @@ class MaskFit(Estimator):
         else:
             cfg = self.config
             center, use_coarse = prior, False
-        e = estimate_pose_mask_space(
-            inp.scene,
-            inp.params,
-            inp.mask,
-            init=center,
-            config=cfg,
-            use_coarse=use_coarse,
-            search_center=center,
-            P_pred=P_prior,
-            compute_covariance=True,
-        )
+
+        def fit(params, covariance=True, roi=None):
+            return estimate_pose_mask_space(
+                inp.scene,
+                params,
+                inp.mask,
+                init=center,
+                config=cfg,
+                use_coarse=use_coarse,
+                search_center=center,
+                P_pred=P_prior,
+                compute_covariance=covariance,
+                roi=roi,
+            )
+
+        past = inp.params.along_track_m < 0
+        if not past:
+            self._dh = 0.0
+        dh = 0.0
+        if self.height_search and past and prior is not None:
+            dh, roi = self._search_height(inp, fit, center=self._dh if self.height_track else 0.0)
+            e = fit(replace(inp.params, height_m=inp.params.height_m + dh), roi=roi)
+            if self.height_track:
+                self._dh = dh
+        elif self.height_search and past and self.height_track:
+            dh = self._dh
+            e = fit(replace(inp.params, height_m=max(inp.params.height_m + dh, 0.3)))
+        else:
+            e = fit(inp.params)
         P = e.covariance.P_data if e.covariance is not None else None
         return Estimate(
             e.state,
@@ -217,8 +256,33 @@ class MaskFit(Estimator):
             P=P,
             n_evals=e.n_coarse_evals,
             n_iters=e.n_refine_iters,
-            extra={"dice": e.dice, "cost": e.cost},
+            extra={"dice": e.dice, "cost": e.cost, "height_corr_m": dh},
         )
+
+    def _search_height(self, inp, fit, center: float = 0.0) -> tuple[float, ROIBox]:
+        """Height correction with the lowest fit cost over ``center`` + the grid, all scored on
+        one ROI so costs compare."""
+        roi = roi_from_mask(inp.mask > 0.25, margin_px=self.config.roi_margin_px)
+        if self.crop_full_rows:
+            roi = crop_full_width_rows(roi, inp.mask > 0.5)
+        h = inp.params.height_m
+        costs: dict[float, float] = {}
+
+        def cost(dh):
+            if dh not in costs:
+                if h + dh < 0.3:
+                    costs[dh] = math.inf
+                else:
+                    try:
+                        costs[dh] = fit(replace(inp.params, height_m=h + dh), covariance=False, roi=roi).cost
+                    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                        costs[dh] = math.inf
+            return costs[dh]
+
+        best = min((center + g for g in self.height_search), key=cost)
+        for step in HEIGHT_SEARCH_REFINE:
+            best = min((best - step, best, best + step), key=cost)
+        return best, roi
 
 
 # ---------------------------------------------------------------- cornerfit

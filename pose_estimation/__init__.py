@@ -8,8 +8,10 @@ from pose_estimation.g_dof import (
     g_dof,
     g_dof_corners,
     g_dof_jacobian_corners,
+    g_dof_polygon,
     mask_iou,
     project_corners_local,
+    project_runway_polygon_local,
     render_runway_mask,
 )
 from pose_estimation.mask_corrupt import CorruptionConfig, corrupt_mask
@@ -48,9 +50,11 @@ __all__ = [
     "g_dof",
     "g_dof_corners",
     "g_dof_jacobian_corners",
+    "g_dof_polygon",
     "l2_loss",
     "mask_iou",
     "project_corners_local",
+    "project_runway_polygon_local",
     "render_runway_mask",
     "roi_from_mask",
     "soft_dice",
